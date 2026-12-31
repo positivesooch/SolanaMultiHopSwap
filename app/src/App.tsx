@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { WalletMultiButton } from "@solana/wallet-adapter-react-ui";
 import { useConnection, useWallet } from "@solana/wallet-adapter-react";
 import { PublicKey } from "@solana/web3.js";
-import { executeRoute, quoteRoute, type RouteQuote } from "./route";
+import { executeRoute, quoteRoute, type RouteQuote, type WalletSigner } from "./route";
 
 const SOL = "So11111111111111111111111111111111111111112";
 const USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
@@ -13,7 +13,6 @@ export default function App() {
   const [inputMint, setInputMint] = useState(SOL);
   const [outputMint, setOutputMint] = useState(USDC);
   const [amount, setAmount] = useState("0.01");
-  const [decimals, setDecimals] = useState("9");
   const [slippage, setSlippage] = useState("100");
   const [pools, setPools] = useState("");
   const [quote, setQuote] = useState<RouteQuote | null>(null);
@@ -28,8 +27,8 @@ export default function App() {
     try {
       new PublicKey(inputMint); new PublicKey(outputMint);
       const result = await quoteRoute({
-        connection, wallet, inputMint, outputMint, amount,
-        inputDecimals: Number(decimals), slippageBps: Number(slippage), poolAddresses,
+        connection, wallet: wallet as unknown as WalletSigner, inputMint, outputMint, amount,
+        slippageBps: Number(slippage), poolAddresses,
       });
       setQuote(result);
       setMessage("Quote ready. Review every hop and confirm the route before signing.");
@@ -43,8 +42,8 @@ export default function App() {
     setBusy(true); setMessage(""); setSignature("");
     try {
       const sig = await executeRoute({
-        connection, wallet, inputMint, outputMint, amount,
-        inputDecimals: Number(decimals), slippageBps: Number(slippage), poolAddresses,
+        connection, wallet: wallet as unknown as WalletSigner, inputMint, outputMint, amount,
+        slippageBps: Number(slippage), poolAddresses,
       });
       setSignature(sig);
       setMessage("Transaction confirmed.");
@@ -68,11 +67,8 @@ export default function App() {
         <div className="card-head"><div><span className="eyebrow">SWAP ROUTE</span><h2>Trade tokens</h2></div><span className="secure"> <i/> Wallet controlled</span></div>
         <label>From token mint</label>
         <input value={inputMint} onChange={(e) => setInputMint(e.target.value)} spellCheck={false}/>
-        <div className="amount-row"><label>Input amount</label><label>Token decimals</label></div>
-        <div className="split">
-          <input value={amount} onChange={(e) => setAmount(e.target.value)} inputMode="decimal"/>
-          <input value={decimals} onChange={(e) => setDecimals(e.target.value)} inputMode="numeric"/>
-        </div>
+        <label>Input amount</label>
+        <input value={amount} onChange={(e) => setAmount(e.target.value)} inputMode="decimal"/>
         <div className="swap-divider"><span>↓</span></div>
         <label>To token mint</label>
         <input value={outputMint} onChange={(e) => setOutputMint(e.target.value)} spellCheck={false}/>
