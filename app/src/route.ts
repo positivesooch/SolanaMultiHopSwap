@@ -44,7 +44,10 @@ export type RouteQuote = {
   inputAmount: string;
 };
 
+const WRAPPED_SOL = new PublicKey("So11111111111111111111111111111111111111112");
+
 function toBaseUnits(value: string, decimals: number): BN {
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 18) throw new Error("Invalid input token decimals.");
   const parsed = new Decimal(value);
   if (!parsed.isFinite() || parsed.lte(0)) throw new Error("Enter an amount greater than zero.");
   const base = parsed.mul(new Decimal(10).pow(decimals));
@@ -56,140 +59,138 @@ function fromBaseUnits(value: BN, decimals: number): string {
   return new Decimal(value.toString()).div(new Decimal(10).pow(decimals)).toFixed();
 }
 
-export async function quoteRoute(request: RouteRequest): Promise<RouteQuote> {
-  const { connection, wallet, inputMint, outputMint, amount, inputDecimals, slippageBps, poolAddresses } = request;
-  if (!wallet.publicKey) throw new Error("Connect your wallet first.");
-  if (poolAddresses.length < 1 || poolAddresses.length > 3) throw new Error("Enter between one and three Whirlpool pool addresses.");
-  if (slippageBps < 1 || slippageBps > 500) throw new Error("Slippage must be between 0.01% and 5%.");
+function validateRequest(request: RouteRequest) {
+  if (!request.wallet.publicKey) throw new Error("Connect your wallet first.");
+  if (request.poolAddresses.length < 1 || request.poolAddresses.length > 3) {
+    throw new Error("Enter between one and three Whirlpool pool addresses.");
+  }
+  if (!Number.isInteger(request.slippageBps) || request.slippageBps < 1 || request.slippageBps > 500) {
+    throw new Error("Slippage must be between 0.01% and 5%.");
+  }
+  new PublicKey(request.inputMint);
+  new PublicKey(request.outputMint);
+  toBaseUnits(request.amount, request.inputDecimals);
+}
 
+async function createClient(connection: Connection, wallet: WalletSigner) {
   const provider = new AnchorProvider(connection, wallet as never, AnchorProvider.defaultOptions());
   const ctx = WhirlpoolContext.withProvider(provider, ORCA_WHIRLPOOL_PROGRAM_ID);
-  const client = buildWhirlpoolClient(ctx);
+  return buildWhirlpoolClient(ctx);
+}
 
-  let currentMint = new PublicKey(inputMint);
-  let currentAmount = toBaseUnits(amount, inputDecimals);
+async function getHopQuote(
+  client: Awaited<ReturnType<typeof createClient>>,
+  poolAddress: string,
+  inputMint: PublicKey,
+  inputAmount: BN,
+  slippageBps: number,
+) {
+  const pool = await client.getPool(new PublicKey(poolAddress));
+  const data = pool.getData();
+  const inputIsA = inputMint.equals(data.tokenMintA);
+  const inputIsB = inputMint.equals(data.tokenMintB);
+  if (!inputIsA && !inputIsB) throw new Error(`Pool ${poolAddress} does not contain the current route token.`);
+  const outputMint = inputIsA ? data.tokenMintB : data.tokenMintA;
+  const quote = await swapQuoteByInputToken(
+    pool,
+    inputMint,
+    inputAmount,
+    Percentage.fromFraction(slippageBps, 10_000),
+    ORCA_WHIRLPOOL_PROGRAM_ID,
+    client.getFetcher(),
+    IGNORE_CACHE,
+    UseFallbackTickArray.Always,
+  );
+  return { pool, outputMint, quote };
+}
+
+export async function quoteRoute(request: RouteRequest): Promise<RouteQuote> {
+  validateRequest(request);
+  const client = await createClient(request.connection, request.wallet);
+  let currentMint = new PublicKey(request.inputMint);
+  let currentAmount = toBaseUnits(request.amount, request.inputDecimals);
   const hops: HopQuote[] = [];
 
-  for (const poolAddress of poolAddresses) {
-    const pool = await client.getPool(new PublicKey(poolAddress));
-    const data = pool.getData();
-    const inputIsA = currentMint.equals(data.tokenMintA);
-    const inputIsB = currentMint.equals(data.tokenMintB);
-    if (!inputIsA && !inputIsB) {
-      throw new Error(`Pool ${poolAddress} does not contain the route's current input token.`);
-    }
-    const nextMint = inputIsA ? data.tokenMintB : data.tokenMintA;
-    const quote = await swapQuoteByInputToken(
-      pool,
-      currentMint,
-      currentAmount,
-      Percentage.fromFraction(slippageBps, 10_000),
-      ORCA_WHIRLPOOL_PROGRAM_ID,
-      client.getFetcher(),
-      IGNORE_CACHE,
-      UseFallbackTickArray.Always,
+  for (let index = 0; index < request.poolAddresses.length; index++) {
+    const { outputMint, quote } = await getHopQuote(
+      client, request.poolAddresses[index], currentMint, currentAmount, request.slippageBps,
     );
-
     hops.push({
-      pool: poolAddress,
+      pool: request.poolAddresses[index],
       inputMint: currentMint.toBase58(),
-      outputMint: nextMint.toBase58(),
+      outputMint: outputMint.toBase58(),
       inputAmount: currentAmount.toString(),
       estimatedOutput: quote.estimatedAmountOut.toString(),
       minimumOutput: quote.otherAmountThreshold.toString(),
     });
-    currentMint = nextMint;
+    if (outputMint.equals(WRAPPED_SOL) && index < request.poolAddresses.length - 1) {
+      throw new Error("Wrapped SOL cannot be an intermediate asset in this version.");
+    }
+    currentMint = outputMint;
     currentAmount = quote.estimatedAmountOut;
   }
 
-  if (!currentMint.equals(new PublicKey(outputMint))) {
+  if (!currentMint.equals(new PublicKey(request.outputMint))) {
     throw new Error("The selected pools do not connect the input token to the requested output token in that order.");
   }
-
-  // Multi-hop WSOL wrapping/cleanup has different lifecycle semantics. Avoid silently
-  // composing a route that could close an intermediate account between swaps.
-  const wrappedSol = new PublicKey("So11111111111111111111111111111111111111112");
-  if (hops.slice(0, -1).some((hop) => hop.outputMint === wrappedSol.toBase58())) {
-    throw new Error("Wrapped SOL cannot be an intermediate asset in this version. Use it only as the first or final asset.");
-  }
-
-  const finalDecimalsInfo = await connection.getParsedAccountInfo(new PublicKey(outputMint));
-  const finalData = finalDecimalsInfo.value?.data;
-  if (!finalData || typeof finalData === "string" || !("parsed" in finalData)) {
+  const outputInfo = await request.connection.getParsedAccountInfo(new PublicKey(request.outputMint));
+  const outputData = outputInfo.value?.data;
+  if (!outputData || typeof outputData === "string" || !("parsed" in outputData)) {
     throw new Error("Could not read output token decimals from the mint account.");
   }
-  const outputDecimals = Number((finalData as { parsed: { info: { decimals: number } } }).parsed.info.decimals);
+  const outputDecimals = Number((outputData as { parsed: { info: { decimals: number } } }).parsed.info.decimals);
   const finalHop = hops[hops.length - 1];
   return {
     hops,
-    inputAmount: amount,
+    inputAmount: request.amount,
     estimatedOutput: fromBaseUnits(new BN(finalHop.estimatedOutput), outputDecimals),
     minimumOutput: fromBaseUnits(new BN(finalHop.minimumOutput), outputDecimals),
   };
 }
 
 export async function executeRoute(request: RouteRequest): Promise<string> {
-  const { connection, wallet, inputMint, amount, inputDecimals, slippageBps, poolAddresses } = request;
-  if (!wallet.publicKey) throw new Error("Connect your wallet first.");
-  if (poolAddresses.length < 1 || poolAddresses.length > 3) throw new Error("A route must have one to three hops.");
-
-  const provider = new AnchorProvider(connection, wallet as never, AnchorProvider.defaultOptions());
-  const ctx = WhirlpoolContext.withProvider(provider, ORCA_WHIRLPOOL_PROGRAM_ID);
-  const client = buildWhirlpoolClient(ctx);
-  let currentMint = new PublicKey(inputMint);
-  let currentAmount = toBaseUnits(amount, inputDecimals);
-  const builtInstructions: Transaction[] = [];
+  validateRequest(request);
+  const client = await createClient(request.connection, request.wallet);
+  let currentMint = new PublicKey(request.inputMint);
+  let currentAmount = toBaseUnits(request.amount, request.inputDecimals);
+  const transactions: Transaction[] = [];
   const extraSigners = [];
 
-  for (const poolAddress of poolAddresses) {
-    const pool = await client.getPool(new PublicKey(poolAddress));
-    const data = pool.getData();
-    const inputIsA = currentMint.equals(data.tokenMintA);
-    if (!inputIsA && !currentMint.equals(data.tokenMintB)) {
-      throw new Error(`Pool ${poolAddress} does not contain the current route token.`);
-    }
-    const nextMint = inputIsA ? data.tokenMintB : data.tokenMintA;
-    const quote = await swapQuoteByInputToken(
-      pool,
-      currentMint,
-      currentAmount,
-      Percentage.fromFraction(slippageBps, 10_000),
-      ORCA_WHIRLPOOL_PROGRAM_ID,
-      client.getFetcher(),
-      IGNORE_CACHE,
-      UseFallbackTickArray.Always,
+  for (let index = 0; index < request.poolAddresses.length; index++) {
+    const { pool, outputMint, quote } = await getHopQuote(
+      client, request.poolAddresses[index], currentMint, currentAmount, request.slippageBps,
     );
-    const builder = await pool.swap(quote, wallet.publicKey);
+    if (outputMint.equals(WRAPPED_SOL) && index < request.poolAddresses.length - 1) {
+      throw new Error("Wrapped SOL cannot be an intermediate asset in this version.");
+    }
+    const builder = await pool.swap(quote, request.wallet.publicKey!);
     const payload = await builder.build({ maxSupportedTransactionVersion: "legacy" });
-    builtInstructions.push(payload.transaction as Transaction);
+    if (!(payload.transaction instanceof Transaction)) {
+      throw new Error("Unexpected transaction version returned by Orca SDK.");
+    }
+    transactions.push(payload.transaction);
     extraSigners.push(...payload.signers);
-    currentMint = nextMint;
+    currentMint = outputMint;
     currentAmount = quote.estimatedAmountOut;
   }
 
-  const finalMint = new PublicKey(request.outputMint);
-  if (!currentMint.equals(finalMint)) {
+  if (!currentMint.equals(new PublicKey(request.outputMint))) {
     throw new Error("The selected pools do not form a continuous route to the requested output token.");
   }
-  const wrappedSol = new PublicKey("So11111111111111111111111111111111111111112");
-  const routeHasWsolIntermediate = poolAddresses.length > 1 && builtInstructions.length > 1;
-  if (routeHasWsolIntermediate && currentMint.equals(wrappedSol)) {
-    throw new Error("Invalid wrapped SOL route.");
-  }
-
   const transaction = new Transaction();
-  for (const built of builtInstructions) transaction.add(...built.instructions);
-  transaction.feePayer = wallet.publicKey;
-  const latest = await connection.getLatestBlockhash("confirmed");
+  for (const built of transactions) transaction.add(...built.instructions);
+  transaction.feePayer = request.wallet.publicKey!;
+  const latest = await request.connection.getLatestBlockhash("confirmed");
   transaction.recentBlockhash = latest.blockhash;
-  for (const signer of extraSigners) transaction.partialSign(signer);
-  const simulated = await connection.simulateTransaction(transaction);
-  if (simulated.value.err) {
-    throw new Error(`Transaction simulation failed: ${JSON.stringify(simulated.value.err)}`);
-  }
-  const signed = await wallet.signTransaction(transaction);
-  const signature = await connection.sendRawTransaction(signed.serialize(), { maxRetries: 3, preflightCommitment: "confirmed" });
-  const confirmation = await connection.confirmTransaction({ signature, ...latest }, "confirmed");
+  if (extraSigners.length) transaction.partialSign(...extraSigners);
+  const simulated = await request.connection.simulateTransaction(transaction);
+  if (simulated.value.err) throw new Error(`Transaction simulation failed: ${JSON.stringify(simulated.value.err)}`);
+  const signed = await request.wallet.signTransaction(transaction);
+  const signature = await request.connection.sendRawTransaction(signed.serialize(), {
+    maxRetries: 3,
+    preflightCommitment: "confirmed",
+  });
+  const confirmation = await request.connection.confirmTransaction({ signature, ...latest }, "confirmed");
   if (confirmation.value.err) throw new Error(`Transaction failed: ${JSON.stringify(confirmation.value.err)}`);
   return signature;
 }
