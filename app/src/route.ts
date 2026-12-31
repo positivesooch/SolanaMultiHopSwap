@@ -23,7 +23,6 @@ export type RouteRequest = {
   inputMint: string;
   outputMint: string;
   amount: string;
-  inputDecimals: number;
   slippageBps: number;
   poolAddresses: string[];
 };
@@ -55,6 +54,17 @@ function toBaseUnits(value: string, decimals: number): BN {
   return new BN(base.toFixed(0));
 }
 
+async function readMintDecimals(connection: Connection, mint: PublicKey): Promise<number> {
+  const info = await connection.getParsedAccountInfo(mint);
+  const data = info.value?.data;
+  if (!data || typeof data === "string" || !("parsed" in data)) {
+    throw new Error(`Could not read token mint decimals for ${mint.toBase58()}.`);
+  }
+  const decimals = Number((data as { parsed: { info: { decimals: number } } }).parsed.info.decimals);
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 18) throw new Error("Unsupported token decimals.");
+  return decimals;
+}
+
 function fromBaseUnits(value: BN, decimals: number): string {
   return new Decimal(value.toString()).div(new Decimal(10).pow(decimals)).toFixed();
 }
@@ -69,7 +79,7 @@ function validateRequest(request: RouteRequest) {
   }
   new PublicKey(request.inputMint);
   new PublicKey(request.outputMint);
-  toBaseUnits(request.amount, request.inputDecimals);
+  // Mint precision is always read from chain; user-entered decimals are never trusted.
 }
 
 async function createClient(connection: Connection, wallet: WalletSigner) {
@@ -108,7 +118,8 @@ export async function quoteRoute(request: RouteRequest): Promise<RouteQuote> {
   validateRequest(request);
   const client = await createClient(request.connection, request.wallet);
   let currentMint = new PublicKey(request.inputMint);
-  let currentAmount = toBaseUnits(request.amount, request.inputDecimals);
+  const inputDecimals = await readMintDecimals(request.connection, new PublicKey(request.inputMint));
+  let currentAmount = toBaseUnits(request.amount, inputDecimals);
   const hops: HopQuote[] = [];
 
   for (let index = 0; index < request.poolAddresses.length; index++) {
@@ -133,12 +144,7 @@ export async function quoteRoute(request: RouteRequest): Promise<RouteQuote> {
   if (!currentMint.equals(new PublicKey(request.outputMint))) {
     throw new Error("The selected pools do not connect the input token to the requested output token in that order.");
   }
-  const outputInfo = await request.connection.getParsedAccountInfo(new PublicKey(request.outputMint));
-  const outputData = outputInfo.value?.data;
-  if (!outputData || typeof outputData === "string" || !("parsed" in outputData)) {
-    throw new Error("Could not read output token decimals from the mint account.");
-  }
-  const outputDecimals = Number((outputData as { parsed: { info: { decimals: number } } }).parsed.info.decimals);
+  const outputDecimals = await readMintDecimals(request.connection, new PublicKey(request.outputMint));
   const finalHop = hops[hops.length - 1];
   return {
     hops,
