@@ -138,7 +138,9 @@ export async function quoteRoute(request: RouteRequest): Promise<RouteQuote> {
       throw new Error("Wrapped SOL cannot be an intermediate asset in this version.");
     }
     currentMint = outputMint;
-    currentAmount = quote.estimatedAmountOut;
+    // Feed the next hop only the prior hop's slippage-protected minimum. Any
+    // excess intermediate tokens remain in the user's own associated account.
+    currentAmount = quote.otherAmountThreshold;
   }
 
   if (!currentMint.equals(new PublicKey(request.outputMint))) {
@@ -158,7 +160,8 @@ export async function executeRoute(request: RouteRequest): Promise<string> {
   validateRequest(request);
   const client = await createClient(request.connection, request.wallet);
   let currentMint = new PublicKey(request.inputMint);
-  let currentAmount = toBaseUnits(request.amount, request.inputDecimals);
+  const inputDecimals = await readMintDecimals(request.connection, currentMint);
+  let currentAmount = toBaseUnits(request.amount, inputDecimals);
   const transactions: Transaction[] = [];
   const extraSigners = [];
 
@@ -177,7 +180,7 @@ export async function executeRoute(request: RouteRequest): Promise<string> {
     transactions.push(payload.transaction);
     extraSigners.push(...payload.signers);
     currentMint = outputMint;
-    currentAmount = quote.estimatedAmountOut;
+    currentAmount = quote.otherAmountThreshold;
   }
 
   if (!currentMint.equals(new PublicKey(request.outputMint))) {
