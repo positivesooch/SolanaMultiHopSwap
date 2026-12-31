@@ -45,7 +45,7 @@ export type RouteQuote = {
 
 const WRAPPED_SOL = new PublicKey("So11111111111111111111111111111111111111112");
 
-function toBaseUnits(value: string, decimals: number): BN {
+export function toBaseUnits(value: string, decimals: number): BN {
   if (!Number.isInteger(decimals) || decimals < 0 || decimals > 18) throw new Error("Invalid input token decimals.");
   const parsed = new Decimal(value);
   if (!parsed.isFinite() || parsed.lte(0)) throw new Error("Enter an amount greater than zero.");
@@ -65,7 +65,7 @@ async function readMintDecimals(connection: Connection, mint: PublicKey): Promis
   return decimals;
 }
 
-function fromBaseUnits(value: BN, decimals: number): string {
+export function fromBaseUnits(value: BN, decimals: number): string {
   return new Decimal(value.toString()).div(new Decimal(10).pow(decimals)).toFixed();
 }
 
